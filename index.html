@@ -491,15 +491,17 @@ async function registrar(tipo, foto){
   document.getElementById('main-view').style.display = 'flex';
   await cargarHoy();
   // Cierre automático para el siguiente compañero (teléfono compartido)
+  // 5 s en total: 2 s para leer la confirmación y 3 s de cuenta regresiva.
   setTimeout(function(){
-    let secs = 8;
+    let secs = 3;
+    const t = document.getElementById('toast');
+    t.textContent = 'Cerrando sesión en ' + secs + 's...'; t.className = 'toast show';
     const iv = setInterval(function(){
       secs--;
-      const t = document.getElementById('toast');
       t.textContent = 'Cerrando sesión en ' + secs + 's...'; t.className = 'toast show';
-      if(secs <= 0){ clearInterval(iv); logout(); }
+      if(secs <= 0){ clearInterval(iv); t.className = 'toast'; logout(); }
     }, 1000);
-  }, 3000);
+  }, 2000);
 }
 
 // Envía un registro. "enVivo": se acaba de checar, la hora la pone el servidor.
