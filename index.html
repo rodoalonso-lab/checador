@@ -253,6 +253,9 @@ body.tema-claro .theme-icon-sol{color:var(--accent)}
       <div class="hist-title">Registros de hoy</div>
       <div id="historial-list"><div style="font-size:12px;color:var(--dim)">Sin registros hoy</div></div>
     </div>
+    <div id="chk-conf" style="display:none"></div>
+    <button class="logout-btn" id="btn-mi-semana" onclick="toggleMiSemana()" style="margin-bottom:8px">📅 Mi semana</button>
+    <div id="chk-semana" style="display:none"></div>
     <div class="theme-toggle" onclick="toggleTema()" title="Cambiar tema"><span class="theme-icon theme-icon-luna">🌙</span><div class="theme-track"><div class="theme-thumb"></div></div><span class="theme-icon theme-icon-sol">☀️</span></div>
         <button class="logout-btn" onclick="logout()">Cerrar sesión</button>
   </div>
@@ -553,6 +556,8 @@ async function mostrarMain(){
   document.getElementById('login-view').style.display = 'none';
   document.getElementById('main-view').style.display = 'flex';
   document.getElementById('main-view').style.flexDirection = 'column';
+  _semOffset = 0; document.getElementById('chk-semana').style.display = 'none';
+  revisarConformidad();
 }
 
 async function cargarHoy(){
@@ -620,6 +625,98 @@ function actualizarBotones(){
   bS.title = !dentro ? 'Debes registrar entrada primero' : '';
 }
 
+
+// ── MI SEMANA y CONFORMIDAD ───────────────────────────
+let _semOffset = 0;
+function lunesMX(offsetSem){
+  const hoy = ahoraServidor().toLocaleDateString('en-CA', { timeZone:'America/Mexico_City' });
+  const d = new Date(hoy + 'T12:00:00'); d.setDate(d.getDate() - ((d.getDay()+6)%7) + 7*(offsetSem||0));
+  return d.toISOString().slice(0,10);
+}
+function sumarDias(f, n){ const d = new Date(f+'T12:00:00'); d.setDate(d.getDate()+n); return d.toISOString().slice(0,10); }
+function resumirSemana(regs, inicio){
+  const nom = ['Lun','Mar','Mié','Jue','Vie','Sáb','Dom'];
+  const dias = []; let total = 0;
+  for(let i=0;i<7;i++){
+    const f = sumarDias(inicio, i);
+    const r = regs.filter(x=>x.fecha===f).sort((a,b)=>String(a.hora).localeCompare(String(b.hora)));
+    let mins = 0, ab = null, sinSal = false;
+    r.forEach(x=>{ if(x.tipo==='entrada'){ if(ab) sinSal = true; ab = x; } else if(ab){ const [eh,em]=ab.hora.split(':').map(Number),[sh,sm]=x.hora.split(':').map(Number); mins += Math.max(0,(sh*60+sm)-(eh*60+em)); ab = null; } });
+    if(ab) sinSal = true;
+    total += mins;
+    const ent = r.find(x=>x.tipo==='entrada'), sal = r.filter(x=>x.tipo==='salida').pop();
+    dias.push({ dia: nom[i]+' '+f.slice(8)+'/'+f.slice(5,7), fecha:f, entrada: ent?ent.hora.slice(0,5):'', salida: sal?sal.hora.slice(0,5):'',
+                mins, sinSal, obra: [...new Set(r.map(x=>x.obra).filter(Boolean))].join(' / ') });
+  }
+  return { dias, total };
+}
+const hmStr = m => Math.floor(m/60)+':'+String(m%60).padStart(2,'0');
+function tablaSemana(res){
+  return '<div style="font-size:12px">' + res.dias.filter(d=>d.entrada||d.salida).map(d=>
+    `<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)">
+       <div><b>${d.dia}</b><div style="font-size:10px;color:var(--dim)">${esc(d.obra||'')}</div></div>
+       <div style="text-align:right">${d.entrada||'—'} – ${d.salida||'—'}<div style="font-size:11px;${d.sinSal?'color:#EF4444':'color:var(--dim)'}">${d.sinSal?'sin salida':hmStr(d.mins)+' h'}</div></div>
+     </div>`).join('') +
+    `<div style="display:flex;justify-content:space-between;padding-top:8px;font-weight:800"><span>Total</span><span>${hmStr(res.total)} h</span></div></div>`;
+}
+async function toggleMiSemana(forzar){
+  const el = document.getElementById('chk-semana');
+  if(el.style.display !== 'none' && !forzar){ el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  el.innerHTML = '<div class="status-card" style="font-size:12px;color:var(--dim)">Cargando…</div>';
+  const ini = lunesMX(_semOffset);
+  let data;
+  try { data = await rpc('checador_semana', { p_pin: pin, p_inicio: ini }); }
+  catch(e){ el.innerHTML = '<div class="status-card" style="font-size:12px;color:var(--dim)">Se necesita señal para ver la semana.</div>'; return; }
+  const res = resumirSemana(data.registros||[], ini);
+  const c = data.conformidad;
+  el.innerHTML = `<div class="status-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <button class="btn-retry" onclick="_semOffset--;toggleMiSemana(true)">◀</button>
+        <div class="status-label" style="margin:0">Semana ${ini.slice(8)}/${ini.slice(5,7)} al ${sumarDias(ini,6).slice(8)}/${sumarDias(ini,6).slice(5,7)}</div>
+        <button class="btn-retry" onclick="if(_semOffset<0){_semOffset++;toggleMiSemana(true)}" ${_semOffset>=0?'disabled style="opacity:.3"':''}>▶</button>
+      </div>
+      ${(data.registros||[]).length ? tablaSemana(res) : '<div style="font-size:12px;color:var(--dim)">Sin registros esta semana</div>'}
+      ${c ? `<div style="margin-top:8px;font-size:11px;color:${c.estado==='acuerdo'?'#5BC4C0':'#F0A500'}">${c.estado==='acuerdo'?'✓ Confirmaste que está correcta':'✗ Marcaste que no está correcta'} (${c.fecha})${c.comentario?': '+esc(c.comentario):''}</div>` : ''}
+    </div>`;
+}
+// Al entrar: si la semana pasada tiene registros y no la ha confirmado, se le pide.
+async function revisarConformidad(){
+  const el = document.getElementById('chk-conf');
+  el.style.display = 'none';
+  if(!currentWorker || currentWorker.sinSenal) return;
+  const ini = lunesMX(-1);
+  let data;
+  try { data = await rpc('checador_semana', { p_pin: pin, p_inicio: ini }); } catch(e){ return; }
+  if(!data || data.conformidad || !(data.registros||[]).length) return;
+  const res = resumirSemana(data.registros, ini);
+  window._confPend = { ini, res };
+  el.style.display = 'block';
+  el.innerHTML = `<div class="status-card" style="border-color:#F0A500">
+      <div class="status-label" style="color:#F0A500">Confirma tu semana pasada</div>
+      <div style="font-size:12px;color:var(--dim);margin-bottom:6px">Del ${ini.slice(8)}/${ini.slice(5,7)} al ${sumarDias(ini,6).slice(8)}/${sumarDias(ini,6).slice(5,7)}. Revisa que tus horas estén bien.</div>
+      ${tablaSemana(res)}
+      <div id="conf-desac" style="display:none;margin-top:8px">
+        <textarea id="conf-com" rows="3" placeholder="¿Qué día o qué hora no está bien?" style="width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px;color:var(--text);font-family:inherit;font-size:13px"></textarea>
+        <button class="btn-confirm" style="width:100%;margin-top:6px;background:#F0A500" onclick="enviarConformidad('desacuerdo')">Enviar a la oficina</button>
+      </div>
+      <div id="conf-btns" style="display:flex;gap:8px;margin-top:10px">
+        <button class="btn-retry" style="flex:1" onclick="document.getElementById('conf-desac').style.display='block';document.getElementById('conf-btns').style.display='none'">✗ No está bien</button>
+        <button class="btn-confirm" style="flex:1" onclick="enviarConformidad('acuerdo')">✓ Está correcta</button>
+      </div>
+    </div>`;
+}
+async function enviarConformidad(estado){
+  const p = window._confPend; if(!p) return;
+  const com = estado==='desacuerdo' ? (document.getElementById('conf-com').value||'').trim() : null;
+  if(estado==='desacuerdo' && com.length < 3){ showToast('Escribe qué no está bien', true); return; }
+  try {
+    await rpc('checador_conformidad', { p_pin: pin, p_inicio: p.ini, p_estado: estado, p_comentario: com,
+      p_total_min: p.res.total, p_resumen: p.res.dias, p_dispositivo: (navigator.userAgent||'').slice(0,180) });
+    document.getElementById('chk-conf').innerHTML = `<div class="status-card" style="font-size:13px;color:${estado==='acuerdo'?'#5BC4C0':'#F0A500'}">${estado==='acuerdo'?'✓ Gracias, tu semana quedó confirmada.':'Listo, la oficina revisará lo que marcaste.'}</div>`;
+    window._confPend = null;
+  } catch(e){ showToast(esErrorDeRed(e) ? 'Sin señal, inténtalo más tarde' : e.message, true); }
+}
 // ── RELOJ (hora del servidor) ─────────────────────────
 function tickClock(){
   const a = ahoraServidor();
