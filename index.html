@@ -189,6 +189,7 @@ body.tema-claro .theme-icon-sol{color:var(--accent)}
       <button class="num-btn del" onclick="pinDel()">⌫</button>
     </div>
     <div id="login-error"></div>
+    <div id="chk-pendientes" style="display:none;margin-top:14px;font-size:12px;color:var(--warning,#F0A500);text-align:center;line-height:1.4"></div>
   </div>
 
   <!-- CAMERA -->
@@ -222,6 +223,7 @@ body.tema-claro .theme-icon-sol{color:var(--accent)}
       </div>
       <div class="worker-name" id="w-nombre">—</div>
       <div class="worker-obra" id="w-obra">—</div>
+      <select id="w-obra-sel" style="margin-top:10px;width:100%;max-width:320px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 12px;color:var(--text);font-size:14px;font-family:inherit"></select>
       <div class="worker-date" id="w-fecha">—</div>
     </div>
     <div class="clock">
@@ -251,20 +253,6 @@ body.tema-claro .theme-icon-sol{color:var(--accent)}
       <div class="hist-title">Registros de hoy</div>
       <div id="historial-list"><div style="font-size:12px;color:var(--dim)">Sin registros hoy</div></div>
     </div>
-    <!-- ADMIN PANEL -->
-    <div id="admin-panel">
-      <div class="admin-title">⚙️ Corrección de registros (Admin)</div>
-      <div id="admin-login">
-        <div style="font-size:12px;color:var(--dim);text-align:center">Ingresa PIN de administrador</div>
-        <input id="admin-pin-input" type="password" inputmode="numeric" maxlength="4" placeholder="••••" oninput="adminPinInput()">
-        <div id="admin-error"></div>
-      </div>
-      <div id="admin-records" style="display:none">
-        <div id="admin-list"></div>
-        <button class="admin-toggle-btn" onclick="cerrarAdmin()" style="margin-top:8px">✕ Cerrar panel admin</button>
-      </div>
-    </div>
-    <button class="admin-toggle-btn" id="btn-admin-toggle" onclick="toggleAdminPanel()" style="margin-bottom:8px">⚙️ Modo administrador</button>
     <div class="theme-toggle" onclick="toggleTema()" title="Cambiar tema"><span class="theme-icon theme-icon-luna">🌙</span><div class="theme-track"><div class="theme-thumb"></div></div><span class="theme-icon theme-icon-sol">☀️</span></div>
         <button class="logout-btn" onclick="logout()">Cerrar sesión</button>
   </div>
@@ -274,20 +262,20 @@ body.tema-claro .theme-icon-sol{color:var(--accent)}
 <!-- Librería compartida Procepal: SUPABASE_URL/KEY, db(), getToken(), fmt(), fmtDate(), showToast(), uploadStorage() -->
 <script src="https://rodoalonso-lab.github.io/metaltek/procepal-lib.js"></script>
 <script>
-// ── SUPABASE STORAGE: subir foto y devolver URL pública ──────────────
-// Usa uploadStorage() de procepal-lib.js internamente
-async function uploadFoto(base64, trabajadorId, fecha, hora) {
-  const base64Data = base64.split(',')[1];
-  const binary = atob(base64Data);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  const blob = new Blob([bytes], { type: 'image/jpeg' });
-  const horaLimpia = hora.replace(/:/g, '-');
-  const storagePath = `${trabajadorId}/${fecha}_${horaLimpia}.jpg`;
-  return await uploadStorage('fotos-asistencias', storagePath, blob, 'image/jpeg');
-}
+// ══════════════════════════════════════════════════════════════════════
+// CHECADOR PROCEPAL — registro electrónico de jornada
+// · El PIN se valida en el servidor (funciones checador_*), nunca se lee
+//   la tabla de trabajadores desde aquí.
+// · La hora la pone el servidor. Sin señal, el registro se guarda en el
+//   teléfono con su hora (corregida con el desfase medido) y se manda
+//   después marcado como "sin señal".
+// · Aquí no se borra nada: las correcciones se hacen en Metaltek con motivo.
+// ══════════════════════════════════════════════════════════════════════
+const CHK_COLA   = 'chk_cola_v1';
+const CHK_CACHE  = 'chk_cache_v1';
+const CHK_OBRAS  = 'chk_obras_v1';
+const CHK_SKEW   = 'chk_skew_v1';
 
-// ── STATE ─────────────────────────────────────────────
 let pin = '';
 let currentWorker = null;
 let obrasData = [];
@@ -297,387 +285,350 @@ let capturedPhoto = null;
 let currentGPS = null;
 let videoStream = null;
 let _gpsWatchId = null;
+let _enviando = false;
+
+function lsGet(k, def){ try{ const v = localStorage.getItem(k); return v ? JSON.parse(v) : def; }catch(e){ return def; } }
+function lsSet(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); return true; }catch(e){ return false; } }
+
+// ── Servidor ──────────────────────────────────────────
+async function rpc(fn, args){
+  const res = await fetch(SUPABASE_URL + '/rest/v1/rpc/' + fn, {
+    method: 'POST',
+    headers: { 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify(args || {})
+  });
+  // Desfase entre el reloj del teléfono y el del servidor
+  const d = res.headers.get('date');
+  if(d){ const s = new Date(d).getTime(); if(!isNaN(s)) lsSet(CHK_SKEW, s - Date.now()); }
+  const txt = await res.text();
+  if(!res.ok){
+    let msg = txt; try{ msg = JSON.parse(txt).message || txt; }catch(e){}
+    const err = new Error(msg); err.servidor = true; throw err;
+  }
+  return txt ? JSON.parse(txt) : null;
+}
+function ahoraServidor(){ return new Date(Date.now() + (lsGet(CHK_SKEW, 0) || 0)); }
+function esErrorDeRed(e){ return !e || !e.servidor; }
+
+async function sha(txt){
+  try{
+    const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('procepal-chk:' + txt));
+    return Array.from(new Uint8Array(b)).map(x=>x.toString(16).padStart(2,'0')).join('');
+  }catch(e){ return null; }
+}
+
+// ── Foto: se sube a Storage (solo alta, nunca se sobrescribe) ─────────
+async function subirFoto(base64, trabajadorId){
+  if(!base64) return null;
+  const bin = atob(base64.split(',')[1]);
+  const bytes = new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);
+  const rnd = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2));
+  const path = 'chk/' + trabajadorId + '/' + new Date().toISOString().slice(0,10) + '_' + rnd + '.jpg';
+  const res = await fetch(SUPABASE_URL + '/storage/v1/object/fotos-asistencias/' + path, {
+    method: 'POST',
+    headers: { 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY, 'Content-Type': 'image/jpeg' },
+    body: new Blob([bytes], { type: 'image/jpeg' })
+  });
+  if(!res.ok){ const e = new Error('No se pudo subir la foto: ' + (await res.text())); e.servidor = true; throw e; }
+  return SUPABASE_URL + '/storage/v1/object/public/fotos-asistencias/' + path;
+}
 
 // ── GPS ───────────────────────────────────────────────
-function startGPS() {
+function startGPS(){
   if(!navigator.geolocation) return;
   _gpsWatchId = navigator.geolocation.watchPosition(
     pos => {
-      currentGPS = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      currentGPS = { lat: pos.coords.latitude, lng: pos.coords.longitude, prec: Math.round(pos.coords.accuracy||0) };
       document.getElementById('gps-dot').className = 'gps-dot ok';
-      document.getElementById('gps-label').textContent = 'Ubicación obtenida ✓';
+      document.getElementById('gps-label').textContent = 'Ubicación obtenida ✓' + (currentGPS.prec ? ' (±' + currentGPS.prec + ' m)' : '');
     },
-    err => {
+    () => {
       document.getElementById('gps-dot').className = 'gps-dot';
-      document.getElementById('gps-label').textContent = 'Sin GPS — continuando';
+      document.getElementById('gps-label').textContent = 'Sin GPS — activa la ubicación del teléfono';
     },
-    { enableHighAccuracy: true, timeout: 10000 }
+    { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
   );
 }
-
-function stopGPS() {
-  if(_gpsWatchId !== null && navigator.geolocation) {
-    navigator.geolocation.clearWatch(_gpsWatchId);
-    _gpsWatchId = null;
-  }
+function stopGPS(){
+  if(_gpsWatchId !== null && navigator.geolocation){ navigator.geolocation.clearWatch(_gpsWatchId); _gpsWatchId = null; }
   currentGPS = null;
 }
 
 // ── PIN ───────────────────────────────────────────────
-function pinPress(d) {
-  if(pin.length >= 4) return;
-  pin += d;
-  updateDots();
-  if(pin.length === 4) setTimeout(verificarPin, 150);
-}
-function pinDel() {
-  pin = pin.slice(0, -1);
-  updateDots();
-  document.getElementById('login-error').textContent = '';
-}
-function updateDots() {
-  for(let i=0;i<4;i++)
-    document.getElementById('dot-'+i).className = 'pin-dot' + (i < pin.length ? ' filled' : '');
-}
+function pinPress(d){ if(pin.length >= 4) return; pin += d; updateDots(); if(pin.length === 4) setTimeout(verificarPin, 150); }
+function pinDel(){ pin = pin.slice(0,-1); updateDots(); document.getElementById('login-error').textContent = ''; }
+function updateDots(){ for(let i=0;i<4;i++) document.getElementById('dot-'+i).className = 'pin-dot' + (i < pin.length ? ' filled' : ''); }
 
-async function verificarPin() {
+async function verificarPin(){
+  const err = document.getElementById('login-error');
+  err.textContent = 'Verificando…';
+  const h = await sha(pin);
   try {
-    const workers = await db('GET', `trabajadores?pin_checador=eq.${pin}&activo=eq.true`);
-    if(!workers || !workers.length) {
-      document.getElementById('login-error').textContent = 'PIN incorrecto';
-      pin = ''; updateDots(); return;
-    }
-    currentWorker = workers[0];
-    obrasData = await db('GET','obras?order=nombre') || [];
-    await mostrarMain();
-  } catch(e) {
-    document.getElementById('login-error').textContent = 'Error de conexión';
-    pin = ''; updateDots();
+    const w = await rpc('checador_login', { p_pin: pin });
+    if(!w){ err.textContent = 'PIN incorrecto'; pin = ''; updateDots(); return; }
+    currentWorker = w;
+    // Se recuerda en este teléfono para poder checar sin señal la próxima vez
+    if(h){ const c = lsGet(CHK_CACHE, {}); c[h] = { id:w.id, nombre:w.nombre, area:w.area, cuadrilla:w.cuadrilla, obra_id:w.obra_id, ultima_obra_id:w.ultima_obra_id, todos_proyectos:w.todos_proyectos }; lsSet(CHK_CACHE, c); }
+    try { obrasData = await rpc('checador_obras', {}) || []; lsSet(CHK_OBRAS, obrasData); } catch(e){ obrasData = lsGet(CHK_OBRAS, []); }
+  } catch(e){
+    if(!esErrorDeRed(e)){ err.textContent = 'Error: ' + e.message; pin=''; updateDots(); return; }
+    // Sin señal: solo entra quien ya checó antes en este teléfono
+    const c = h ? lsGet(CHK_CACHE, {})[h] : null;
+    if(!c){ err.textContent = 'Sin señal. La primera vez se necesita internet para registrar tu PIN en este teléfono.'; pin=''; updateDots(); return; }
+    currentWorker = Object.assign({}, c, { sinSenal: true });
+    obrasData = lsGet(CHK_OBRAS, []);
   }
+  err.textContent = '';
+  await mostrarMain();
 }
 
-function logout() {
+function logout(){
   currentWorker = null; pin = ''; pendingTipo = null; capturedPhoto = null;
-  stopCamera();
-  stopGPS();
-  updateDots();
+  stopCamera(); stopGPS(); updateDots();
   document.getElementById('login-error').textContent = '';
   document.getElementById('main-view').style.display = 'none';
   document.getElementById('camera-view').style.display = 'none';
   document.getElementById('login-view').style.display = 'block';
+  renderPendientesLogin();
 }
 
-// ── CAMERA ────────────────────────────────────────────
-async function iniciarRegistro(tipo) {
-  pendingTipo = tipo;
-  capturedPhoto = null;
+// ── OBRA ──────────────────────────────────────────────
+function obraSeleccionada(){ const s = document.getElementById('w-obra-sel'); return s && s.value ? s.value : null; }
+function pintarSelectorObra(){
+  const s = document.getElementById('w-obra-sel');
+  const w = currentWorker;
+  const recordada = lsGet('chk_obra_' + w.id, null);
+  const pref = recordada || w.ultima_obra_id || w.obra_id || '';
+  s.innerHTML = '<option value="">— Elige la obra o lugar —</option>' +
+    obrasData.map(o => '<option value="'+o.id+'"'+(o.id===pref?' selected':'')+'>'+esc(o.nombre)+'</option>').join('');
+  s.onchange = () => { lsSet('chk_obra_' + w.id, s.value || null); actualizarBotones(); };
+}
+function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+// ── CÁMARA ────────────────────────────────────────────
+async function iniciarRegistro(tipo){
+  if(!obraSeleccionada()){ showToast('Primero elige la obra o lugar donde estás', true); return; }
+  pendingTipo = tipo; capturedPhoto = null;
   document.getElementById('photo-preview-wrap').style.display = 'none';
   document.getElementById('video-container').style.display = 'block';
   document.querySelector('.capture-btn').style.display = 'flex';
   document.getElementById('camera-view').style.flexDirection = 'column';
-
   try {
-    videoStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'user', width: 480, height: 480 },
-      audio: false
-    });
+    videoStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'user', width:480, height:480 }, audio:false });
     document.getElementById('video').srcObject = videoStream;
-  } catch(e) {
+  } catch(e){
     showToast('⚠️ Se requiere acceso a la cámara para checar', true);
-    pendingTipo = null;
-    return;
+    pendingTipo = null; return;
   }
-
   document.getElementById('main-view').style.display = 'none';
   document.getElementById('camera-view').style.display = 'flex';
   startGPS();
 }
-
-function tomarFoto() {
-  const video = document.getElementById('video');
-  const canvas = document.getElementById('canvas');
-  canvas.width = 480; canvas.height = 480;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(video, 0, 0, 480, 480);
-  capturedPhoto = canvas.toDataURL('image/jpeg', 0.7);
+function tomarFoto(){
+  const video = document.getElementById('video'), canvas = document.getElementById('canvas');
+  canvas.width = 360; canvas.height = 360;
+  canvas.getContext('2d').drawImage(video, 0, 0, 360, 360);
+  capturedPhoto = canvas.toDataURL('image/jpeg', 0.65);
   document.getElementById('photo-preview').src = capturedPhoto;
   document.getElementById('photo-preview-wrap').style.display = 'flex';
   document.getElementById('video-container').style.display = 'none';
   document.querySelector('.capture-btn').style.display = 'none';
 }
-
-function reintentarFoto() {
+function reintentarFoto(){
   capturedPhoto = null;
   document.getElementById('photo-preview-wrap').style.display = 'none';
   document.getElementById('video-container').style.display = 'block';
   document.querySelector('.capture-btn').style.display = 'flex';
 }
-
-async function confirmarRegistro() {
+async function confirmarRegistro(){
   const btn = document.getElementById('confirm-btn');
   btn.textContent = 'Guardando...'; btn.disabled = true;
   stopCamera();
   await registrar(pendingTipo, capturedPhoto);
   btn.textContent = '✓ Confirmar'; btn.disabled = false;
 }
-
-function cancelarCamera() {
-  pendingTipo = null; capturedPhoto = null;
-  stopCamera();
+function cancelarCamera(){
+  pendingTipo = null; capturedPhoto = null; stopCamera(); stopGPS();
   document.getElementById('camera-view').style.display = 'none';
   document.getElementById('main-view').style.display = 'flex';
 }
-
-function stopCamera() {
-  if(videoStream) { videoStream.getTracks().forEach(t=>t.stop()); videoStream = null; }
-}
+function stopCamera(){ if(videoStream){ videoStream.getTracks().forEach(t=>t.stop()); videoStream = null; } }
 
 // ── REGISTRAR ─────────────────────────────────────────
-async function registrar(tipo, foto) {
-  const ahora = new Date();
-  const hora  = ahora.toTimeString().slice(0,8);
-  const fecha = ahora.toISOString().slice(0,10);
-
+async function registrar(tipo, foto){
+  const item = {
+    uid: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()),
+    pin, trabajador_id: currentWorker.id, nombre: currentWorker.nombre,
+    tipo, obra_id: obraSeleccionada(),
+    lat: currentGPS ? currentGPS.lat : null, lng: currentGPS ? currentGPS.lng : null,
+    foto, momento: ahoraServidor().toISOString(),
+    dispositivo: (navigator.userAgent || '').slice(0, 180)
+  };
+  stopGPS();
+  let msg;
   try {
-    // Subir foto a Supabase Storage y guardar solo la URL (no el base64 en DB)
-    let fotoUrl = null;
-    if (foto) {
-      fotoUrl = await uploadFoto(foto, currentWorker.id, fecha, hora);
+    const r = await enviarItem(item, true);
+    msg = (tipo==='entrada' ? '✅ Entrada ' : '🔴 Salida ') + 'registrada a las ' + String(r.hora).slice(0,5);
+    if(r.distancia_m != null && r.distancia_m > 300) msg += ' · ⚠ lejos de la obra (' + Math.round(r.distancia_m) + ' m)';
+  } catch(e){
+    if(esErrorDeRed(e)){
+      const cola = lsGet(CHK_COLA, []); cola.push(item);
+      if(!lsSet(CHK_COLA, cola)){ item.foto = null; cola[cola.length-1] = item; lsSet(CHK_COLA, cola); }
+      msg = '📶 Sin señal: guardado en el teléfono a las ' + new Date(item.momento).toTimeString().slice(0,5) + '. Se enviará solo al haber señal.';
+    } else {
+      showToast('❌ No se registró: ' + e.message, true);
+      document.getElementById('camera-view').style.display = 'none';
+      document.getElementById('main-view').style.display = 'flex';
+      return;
     }
-
-    await db('POST','asistencias',{
-      trabajador_id: currentWorker.id,
-      obra_id: currentWorker.todos_proyectos ? null : currentWorker.obra_id,
-      tipo, fecha, hora,
-      lat: currentGPS?.lat || null,
-      lng: currentGPS?.lng || null,
-      foto_url: fotoUrl || null
-    });
-    const labels = { entrada:'✅ Entrada registrada', salida:'🔴 Salida registrada', descanso:'☕ Descanso registrado', extra:'⏱ Hora extra registrada' };
-    showToast(labels[tipo] || 'Registrado');
-    document.getElementById('camera-view').style.display = 'none';
-    // Show confirmation then auto-logout after 3 seconds
-    document.getElementById('main-view').style.display = 'flex';
-    await cargarHoy();
-    setTimeout(function(){
-      let secs = 8;
-      const interval = setInterval(function(){
-        secs--;
-        const toast = document.getElementById('toast');
-        toast.textContent = 'Cerrando sesión en ' + secs + 's...';
-        toast.className = 'toast show';
-        if(secs <= 0){
-          clearInterval(interval);
-          logout();
-        }
-      }, 1000);
-    }, 2000);
-  } catch(e) {
-    showToast('Error al registrar', true);
-    document.getElementById('camera-view').style.display = 'none';
-    document.getElementById('main-view').style.display = 'flex';
   }
+  showToast(msg);
+  document.getElementById('camera-view').style.display = 'none';
+  document.getElementById('main-view').style.display = 'flex';
+  await cargarHoy();
+  // Cierre automático para el siguiente compañero (teléfono compartido)
+  setTimeout(function(){
+    let secs = 8;
+    const iv = setInterval(function(){
+      secs--;
+      const t = document.getElementById('toast');
+      t.textContent = 'Cerrando sesión en ' + secs + 's...'; t.className = 'toast show';
+      if(secs <= 0){ clearInterval(iv); logout(); }
+    }, 1000);
+  }, 3000);
 }
 
+// Envía un registro. "enVivo": se acaba de checar, la hora la pone el servidor.
+async function enviarItem(item, enVivo){
+  let fotoUrl = null;
+  if(item.foto) fotoUrl = await subirFoto(item.foto, item.trabajador_id);
+  return await rpc('checador_registrar', {
+    p_pin: item.pin, p_tipo: item.tipo, p_obra_id: item.obra_id,
+    p_lat: item.lat, p_lng: item.lng, p_foto_url: fotoUrl,
+    p_hora_dispositivo: enVivo ? null : item.momento,
+    p_dispositivo: item.dispositivo
+  });
+}
+
+// Manda lo que quedó guardado sin señal, en orden.
+async function enviarPendientes(){
+  if(_enviando) return;
+  let cola = lsGet(CHK_COLA, []);
+  if(!cola.length){ renderPendientesLogin(); return; }
+  _enviando = true;
+  try {
+    while(cola.length){
+      const it = cola[0];
+      try { await enviarItem(it, false); }
+      catch(e){
+        if(esErrorDeRed(e)) break;                // sigue sin señal: se reintenta después
+        it.error = e.message; it.intentos = (it.intentos||0) + 1;
+        if(it.intentos >= 3){                     // error del servidor repetido: se aparta para revisión
+          const rev = lsGet('chk_rechazados_v1', []); rev.push(it); lsSet('chk_rechazados_v1', rev);
+        } else { lsSet(CHK_COLA, cola); break; }
+      }
+      cola.shift(); lsSet(CHK_COLA, cola);
+    }
+  } finally { _enviando = false; renderPendientesLogin(); }
+  if(currentWorker && !lsGet(CHK_COLA, []).some(x=>x.trabajador_id===currentWorker.id)) cargarHoy();
+}
+function renderPendientesLogin(){
+  const el = document.getElementById('chk-pendientes'); if(!el) return;
+  const n = lsGet(CHK_COLA, []).length, r = lsGet('chk_rechazados_v1', []).length;
+  el.textContent = n ? ('📶 ' + n + ' registro' + (n>1?'s':'') + ' guardado' + (n>1?'s':'') + ' sin señal, se enviará' + (n>1?'n':'') + ' al haber internet') : '';
+  if(r) el.textContent += (n?' · ':'') + '⚠ ' + r + ' rechazado' + (r>1?'s':'') + ': avisa a la oficina';
+  el.style.display = (n||r) ? 'block' : 'none';
+}
+window.addEventListener('online', enviarPendientes);
+setInterval(enviarPendientes, 60000);
+
 // ── MAIN ─────────────────────────────────────────────
-async function mostrarMain() {
+async function mostrarMain(){
   const w = currentWorker;
-  const obra = w.todos_proyectos ? 'Todos los proyectos' : (obrasData.find(o=>o.id===w.obra_id)?.nombre || '—');
   document.getElementById('w-nombre').textContent = w.nombre;
-  document.getElementById('w-obra').textContent = w.puesto ? `${w.puesto} · ${obra}` : obra;
+  document.getElementById('w-obra').textContent = (w.cuadrilla || w.area || '') + (w.sinSenal ? ' · 📶 sin señal' : '');
+  pintarSelectorObra();
   await cargarHoy();
   document.getElementById('login-view').style.display = 'none';
   document.getElementById('main-view').style.display = 'flex';
   document.getElementById('main-view').style.flexDirection = 'column';
 }
 
-async function cargarHoy() {
-  // Use device date but validate against reasonable range
-  const hoy = new Date().toISOString().slice(0,10);
-  try {
-    hoyRegistros = await db('GET', `asistencias?trabajador_id=eq.${currentWorker.id}&fecha=eq.${hoy}&order=hora.asc`) || [];
-  } catch(e) { hoyRegistros = []; }
-  renderEstado();
-  renderHistorial();
-  actualizarBotones();
-  // Show last foto as avatar
-  const conFoto = [...hoyRegistros].reverse().find(r=>r.foto_url || r.foto_base64);
-  const wrap = document.getElementById('w-avatar-wrap');
-  if(conFoto) {
-    const _fotoSrc = conFoto.foto_url || conFoto.foto_base64;
-    wrap.innerHTML = `<img class="worker-avatar" src="${_fotoSrc}" alt="foto">`;
-  } else {
-    wrap.innerHTML = '<div class="worker-avatar-placeholder">👷</div>';
+async function cargarHoy(){
+  let delServidor = [];
+  if(!currentWorker) return;
+  const hoy = ahoraServidor().toLocaleDateString('en-CA', { timeZone:'America/Mexico_City' });
+  const kHoy = 'chk_hoy_' + currentWorker.id;
+  let ok = false;
+  if(!currentWorker.sinSenal){
+    try { delServidor = await rpc('checador_hoy', { p_pin: pin }) || []; ok = true; lsSet(kHoy, { fecha: hoy, regs: delServidor }); }
+    catch(e){ delServidor = []; }
   }
+  if(!ok){ const c = lsGet(kHoy, null); delServidor = (c && c.fecha === hoy) ? c.regs : []; }
+  const enCola = lsGet(CHK_COLA, []).filter(x => x.trabajador_id === currentWorker.id).map(x => {
+    const d = new Date(x.momento);
+    return { tipo:x.tipo, fecha:d.toLocaleDateString('en-CA',{timeZone:'America/Mexico_City'}),
+             hora:d.toLocaleTimeString('en-GB',{timeZone:'America/Mexico_City',hour12:false}),
+             foto_url:x.foto, obra:(obrasData.find(o=>o.id===x.obra_id)||{}).nombre, pendiente:true };
+  }).filter(x => x.fecha === hoy);
+  hoyRegistros = delServidor.concat(enCola).sort((a,b)=> String(a.hora).localeCompare(String(b.hora)));
+  renderEstado(); renderHistorial(); actualizarBotones();
+  const conFoto = [...hoyRegistros].reverse().find(r=>r.foto_url);
+  document.getElementById('w-avatar-wrap').innerHTML = conFoto
+    ? '<img class="worker-avatar" src="'+conFoto.foto_url+'" alt="foto">'
+    : '<div class="worker-avatar-placeholder">👷</div>';
 }
 
-function renderEstado() {
-  const entradas = hoyRegistros.filter(r => r.tipo === 'entrada');
-  const salidas  = hoyRegistros.filter(r => r.tipo === 'salida');
-  const primeraEntrada = entradas[0];
-  const ultimaSalida  = salidas[salidas.length - 1];
-
-  document.getElementById('st-entrada').textContent = primeraEntrada ? primeraEntrada.hora.slice(0,5) : '—';
-  document.getElementById('st-salida').textContent  = ultimaSalida   ? ultimaSalida.hora.slice(0,5)   : '—';
-
-  // Calculate total worked hours from pairs
-  let totalMins = 0;
-  let ei = 0;
-  for(let i = 0; i < hoyRegistros.length - 1; i++) {
-    const r = hoyRegistros[i];
-    const next = hoyRegistros[i+1];
-    if(r.tipo === 'entrada' && next.tipo === 'salida') {
-      const [eh, em] = r.hora.split(':').map(Number);
-      const [sh, sm] = next.hora.split(':').map(Number);
-      let mins = (sh*60+sm) - (eh*60+em);
-      if(mins < 0) mins += 24*60; // Overnight shift
-      totalMins += mins;
+function renderEstado(){
+  const entradas = hoyRegistros.filter(r=>r.tipo==='entrada'), salidas = hoyRegistros.filter(r=>r.tipo==='salida');
+  document.getElementById('st-entrada').textContent = entradas[0] ? entradas[0].hora.slice(0,5) : '—';
+  document.getElementById('st-salida').textContent  = salidas.length ? salidas[salidas.length-1].hora.slice(0,5) : '—';
+  let mins = 0;
+  for(let i=0;i<hoyRegistros.length-1;i++){
+    const r = hoyRegistros[i], n = hoyRegistros[i+1];
+    if(r.tipo==='entrada' && n.tipo==='salida'){
+      const [eh,em] = r.hora.split(':').map(Number), [sh,sm] = n.hora.split(':').map(Number);
+      let m = (sh*60+sm) - (eh*60+em); if(m < 0) m += 1440; mins += m;
     }
   }
-  const horas = totalMins / 60;
-  document.getElementById('st-horas').textContent = horas > 0 ? horas.toFixed(1)+'h' : '0h';
+  document.getElementById('st-horas').textContent = mins > 0 ? (mins/60).toFixed(1)+'h' : '0h';
 }
 
-function renderHistorial() {
-  const tipoIcon  = { entrada:'🟢', salida:'🔴', descanso:'☕', extra:'⏱' };
-  const tipoColor = { entrada:'#5BC4C0', salida:'#EF4444', descanso:'#F0A500', extra:'#3B9EBF' };
+function renderHistorial(){
   const el = document.getElementById('historial-list');
-  if(!hoyRegistros.length) {
-    el.innerHTML = '<div style="font-size:12px;color:var(--dim)">Sin registros hoy</div>';
-    return;
-  }
+  if(!hoyRegistros.length){ el.innerHTML = '<div style="font-size:12px;color:var(--dim)">Sin registros hoy</div>'; return; }
   el.innerHTML = [...hoyRegistros].reverse().map(r => `
     <div class="hist-row">
       <div style="flex:1">
-        <div class="hist-tipo" style="color:${tipoColor[r.tipo]||'var(--text)'}">
-          ${tipoIcon[r.tipo]||'•'} ${r.tipo.charAt(0).toUpperCase()+r.tipo.slice(1)}
-        </div>
-        ${r.lat ? `<div style="font-size:10px;color:var(--dim)"><a href="https://maps.google.com/?q=${r.lat},${r.lng}" target="_blank" style="color:var(--accent)">📍 Ver ubicación</a></div>` : '<div style="font-size:10px;color:var(--dim)">Sin GPS</div>'}
+        <div class="hist-tipo" style="color:${r.tipo==='entrada'?'#5BC4C0':'#EF4444'}">${r.tipo==='entrada'?'🟢 Entrada':'🔴 Salida'}</div>
+        <div style="font-size:10px;color:var(--dim)">${esc(r.obra||'')}${r.pendiente?' · 📶 pendiente de enviar':(r.origen==='sin_senal'?' · enviado sin señal':'')}</div>
       </div>
       <div class="hist-hora">${r.hora.slice(0,5)}</div>
-      ${(r.foto_url||r.foto_base64) ? `<img class="hist-foto" src="${r.foto_url||r.foto_base64}" alt="foto">` : '<div style="width:36px;height:36px;border-radius:50%;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:16px;flex-shrink:0">👤</div>'}
+      ${r.foto_url ? `<img class="hist-foto" src="${r.foto_url}" alt="foto">` : '<div style="width:36px;height:36px;border-radius:50%;border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:16px;flex-shrink:0">👤</div>'}
     </div>`).join('');
 }
 
-function actualizarBotones() {
-  // Get last registro tipo to determine what's allowed next
-  const ultimo = hoyRegistros.length ? hoyRegistros[hoyRegistros.length - 1] : null;
-  const tieneEntrada = hoyRegistros.some(r => r.tipo === 'entrada');
-  const ultimoFueSalida = ultimo && ultimo.tipo === 'salida';
-  const ultimoFueEntrada = ultimo && ultimo.tipo === 'entrada';
-
-  // Entrada: disponible si no hay registros, o si el último fue salida (para registrar reentrada)
-  const entradaDisabled = ultimoFueEntrada;
-  // Salida: disponible solo si el último fue entrada
-  const salidaDisabled = !tieneEntrada || ultimoFueSalida || !ultimoFueEntrada;
-
-  const btnEntrada = document.getElementById('btn-entrada');
-  const btnSalida  = document.getElementById('btn-salida');
-
-  btnEntrada.className = 'check-btn entrada' + (entradaDisabled ? ' disabled' : '');
-  btnSalida.className  = 'check-btn salida'  + (salidaDisabled  ? ' disabled' : '');
-  btnEntrada.disabled = entradaDisabled;
-  btnSalida.disabled  = salidaDisabled;
-  btnSalida.title = salidaDisabled && !tieneEntrada ? 'Debes registrar entrada primero' : '';
+function actualizarBotones(){
+  const ultimo = hoyRegistros.length ? hoyRegistros[hoyRegistros.length-1] : null;
+  const dentro = !!(ultimo && ultimo.tipo === 'entrada');
+  const sinObra = !obraSeleccionada();
+  const bE = document.getElementById('btn-entrada'), bS = document.getElementById('btn-salida');
+  bE.disabled = dentro || sinObra; bS.disabled = !dentro || sinObra;
+  bE.className = 'check-btn entrada' + (bE.disabled ? ' disabled' : '');
+  bS.className = 'check-btn salida'  + (bS.disabled ? ' disabled' : '');
+  bS.title = !dentro ? 'Debes registrar entrada primero' : '';
 }
 
-// ── ADMIN ─────────────────────────────────────────────
-let adminUnlocked = false;
-let adminPin = '0000'; // fallback, will be loaded from Supabase
-
-async function loadAdminPin() {
-  try {
-    // Get admin PIN from perfiles where rol=admin
-    const admins = await db('GET', 'perfiles?rol=eq.admin&select=pin_app&limit=1');
-    if(admins && admins.length && admins[0].pin_app) {
-      adminPin = admins[0].pin_app.toString();
-    }
-  } catch(e) { /* use fallback */ }
-}
-
-function toggleAdminPanel() {
-  const panel = document.getElementById('admin-panel');
-  const isVisible = panel.style.display !== 'none';
-  if (isVisible) {
-    cerrarAdmin();
-  } else {
-    panel.style.display = 'block';
-    adminUnlocked = false;
-    document.getElementById('admin-login').style.display = 'flex';
-    document.getElementById('admin-records').style.display = 'none';
-    document.getElementById('admin-pin-input').value = '';
-    document.getElementById('admin-error').textContent = '';
-    document.getElementById('admin-pin-input').focus();
-  }
-}
-
-function adminPinInput() {
-  const val = document.getElementById('admin-pin-input').value;
-  document.getElementById('admin-error').textContent = '';
-  if (val.length === 4) {
-    if (val === adminPin) {
-      adminUnlocked = true;
-      document.getElementById('admin-login').style.display = 'none';
-      document.getElementById('admin-records').style.display = 'block';
-      renderAdminRecords();
-    } else {
-      document.getElementById('admin-error').textContent = 'PIN incorrecto';
-      document.getElementById('admin-pin-input').value = '';
-    }
-  }
-}
-
-function renderAdminRecords() {
-  const tipoIcon  = { entrada:'🟢', salida:'🔴', descanso:'☕', extra:'⏱' };
-  const tipoColor = { entrada:'#5BC4C0', salida:'#EF4444', descanso:'#F0A500', extra:'#3B9EBF' };
-  const el = document.getElementById('admin-list');
-  if (!hoyRegistros.length) {
-    el.innerHTML = '<div style="font-size:12px;color:var(--dim);padding:4px 0">Sin registros hoy para corregir</div>';
-    return;
-  }
-  el.innerHTML = [...hoyRegistros].reverse().map(r => `
-    <div class="admin-row" id="admin-row-${r.id}">
-      <div class="admin-row-info">
-        <div class="admin-row-tipo" style="color:${tipoColor[r.tipo]||'var(--text)'}">
-          ${tipoIcon[r.tipo]||'•'} ${r.tipo.charAt(0).toUpperCase()+r.tipo.slice(1)}
-        </div>
-        <div class="admin-row-hora">${r.hora.slice(0,5)} · ${r.fecha}</div>
-      </div>
-      <button class="admin-delete-btn" onclick="eliminarRegistro('${r.id}')">🗑 Eliminar</button>
-    </div>`).join('');
-}
-
-async function eliminarRegistro(id) {
-  if (!adminUnlocked) return;
-  if (!confirm('¿Eliminar este registro? Esta acción no se puede deshacer.')) return;
-  try {
-    await db('DELETE', `asistencias?id=eq.${id}`);
-    showToast('Registro eliminado');
-    await cargarHoy();
-    renderAdminRecords();
-  } catch(e) {
-    showToast('Error al eliminar', true);
-  }
-}
-
-function cerrarAdmin() {
-  adminUnlocked = false;
-  document.getElementById('admin-panel').style.display = 'none';
-  document.getElementById('admin-pin-input').value = '';
-}
-
-// ── RELOJ ─────────────────────────────────────────────
-function tickClock() {
-  const ahora = new Date();
-  const h = String(ahora.getHours()).padStart(2,'0');
-  const m = String(ahora.getMinutes()).padStart(2,'0');
-  const s = String(ahora.getSeconds()).padStart(2,'0');
-  document.getElementById('clock-time').textContent = `${h}:${m}:${s}`;
-  const dias = ['Domingo','Lunes','Martes','Miércoles','Jueves','Viernes','Sábado'];
-  const meses = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
-  const fecha = `${dias[ahora.getDay()]}, ${ahora.getDate()} ${meses[ahora.getMonth()]} ${ahora.getFullYear()}`;
-  document.getElementById('clock-date').textContent = fecha;
-  document.getElementById('w-fecha').textContent = `${dias[ahora.getDay()]}, ${ahora.getDate()} ${meses[ahora.getMonth()]}`;
+// ── RELOJ (hora del servidor) ─────────────────────────
+function tickClock(){
+  const a = ahoraServidor();
+  const p = new Intl.DateTimeFormat('es-MX', { timeZone:'America/Mexico_City', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false }).format(a);
+  document.getElementById('clock-time').textContent = p;
+  const f = new Intl.DateTimeFormat('es-MX', { timeZone:'America/Mexico_City', weekday:'long', day:'numeric', month:'short', year:'numeric' }).format(a);
+  const fc = f.charAt(0).toUpperCase() + f.slice(1);
+  document.getElementById('clock-date').textContent = fc;
+  document.getElementById('w-fecha').textContent = fc;
 }
 setInterval(tickClock, 1000);
 tickClock();
@@ -685,7 +636,9 @@ tickClock();
 // ── INIT ─────────────────────────────────────────────
 document.getElementById('loading-overlay').style.display = 'none';
 document.getElementById('login-view').style.display = 'block';
-loadAdminPin(); // Load admin PIN from Supabase
+renderPendientesLogin();
+enviarPendientes();
+rpc('checador_obras', {}).then(o => { if(o){ obrasData = o; lsSet(CHK_OBRAS, o); } }).catch(()=>{});
 
 function toggleTema(){var c=document.body.classList.toggle('tema-claro');localStorage.setItem('proc_tema',c?'claro':'oscuro');}
 function aplicarTemaGuardado(){if(localStorage.getItem('proc_tema')==='claro')document.body.classList.add('tema-claro');}
