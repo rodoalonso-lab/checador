@@ -1,5 +1,5 @@
 // Checador AYVJ — Service Worker
-const CACHE_VERSION = 'ayvj-checador-v1';
+const CACHE_VERSION = 'ayvj-checador-v2';
 const CACHE_FILES = [
   './',
   './index.html',
