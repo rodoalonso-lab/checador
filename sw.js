@@ -1,5 +1,5 @@
 // Checador Procepal — Service Worker
-const CACHE_VERSION = 'checador-v3';
+const CACHE_VERSION = 'checador-v4';
 const CACHE_FILES = [
   '/checador/',
   '/checador/index.html',

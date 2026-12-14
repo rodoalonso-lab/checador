@@ -189,6 +189,22 @@ body.tema-claro .theme-icon-sol{color:var(--accent)}
       <button class="num-btn del" onclick="pinDel()">⌫</button>
     </div>
     <div id="login-error"></div>
+    <div id="equipo-obra" style="margin-top:12px;font-size:13px;text-align:center;color:var(--text)"></div>
+    <button id="equipo-link" onclick="abrirEquipo()" style="display:block;margin:8px auto 0;background:none;border:none;color:var(--dim);font-size:12px;text-decoration:underline;cursor:pointer;font-family:inherit">📌 Fijar obra en este equipo</button>
+    <div id="equipo-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:999;align-items:center;justify-content:center;padding:20px">
+      <div style="background:#fff;color:#222;border-radius:14px;padding:20px;width:100%;max-width:340px;font-family:inherit">
+        <div style="font-weight:700;font-size:16px;margin-bottom:6px">📌 Obra fija de este equipo</div>
+        <div style="font-size:12px;color:#666;margin-bottom:12px;line-height:1.4">Todos los que chequen en este celular quedarán registrados en la obra elegida. Solo dirección puede cambiarla.</div>
+        <select id="equipo-sel" style="width:100%;padding:10px;border:1px solid #ccc;border-radius:8px;font-size:14px;margin-bottom:10px;font-family:inherit"></select>
+        <input id="equipo-clave" type="password" inputmode="numeric" placeholder="PIN de director (Metaltek)" style="width:100%;box-sizing:border-box;padding:10px;border:1px solid #ccc;border-radius:8px;font-size:14px;margin-bottom:6px;font-family:inherit">
+        <div id="equipo-err" style="font-size:12px;color:#c0392b;min-height:16px;margin-bottom:8px"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button onclick="guardarEquipo(false)" style="flex:1;background:#2a9d99;color:#fff;border:none;border-radius:8px;padding:10px;font-weight:600;cursor:pointer;font-family:inherit">Fijar</button>
+          <button id="equipo-quitar" onclick="guardarEquipo(true)" style="flex:1;background:#eee;color:#222;border:none;border-radius:8px;padding:10px;cursor:pointer;font-family:inherit">Quitar</button>
+          <button onclick="cerrarEquipo()" style="flex:1;background:none;color:#666;border:1px solid #ccc;border-radius:8px;padding:10px;cursor:pointer;font-family:inherit">Cancelar</button>
+        </div>
+      </div>
+    </div>
     <div id="chk-pendientes" style="display:none;margin-top:14px;font-size:12px;color:var(--warning,#F0A500);text-align:center;line-height:1.4"></div>
   </div>
 
@@ -398,9 +414,47 @@ function logout(){
 
 // ── OBRA ──────────────────────────────────────────────
 function obraSeleccionada(){ const s = document.getElementById('w-obra-sel'); return s && s.value ? s.value : null; }
+// Obra fija por equipo (celular o tablet de la obra)
+const CHK_EQUIPO = 'chk_obra_equipo';
+function obraEquipo(){ return lsGet(CHK_EQUIPO, null); }
+function pintarEquipoLogin(){
+  const e = obraEquipo();
+  document.getElementById('equipo-obra').innerHTML = e ? '📌 Este equipo checa en <b>' + esc(e.nombre) + '</b>' : '';
+  document.getElementById('equipo-link').textContent = e ? 'Cambiar obra del equipo' : '📌 Fijar obra en este equipo';
+}
+async function abrirEquipo(){
+  const m = document.getElementById('equipo-modal'), sel = document.getElementById('equipo-sel');
+  document.getElementById('equipo-err').textContent = '';
+  document.getElementById('equipo-clave').value = '';
+  try { const o = await rpc('checador_obras', {}); if(o){ obrasData = o; lsSet(CHK_OBRAS, o); } } catch(e){ if(!obrasData.length) obrasData = lsGet(CHK_OBRAS, []); }
+  const e = obraEquipo();
+  sel.innerHTML = '<option value="">— Elige la obra —</option>' + obrasData.map(o => '<option value="'+o.id+'"'+(e && e.id===o.id?' selected':'')+'>'+esc(o.nombre)+'</option>').join('');
+  document.getElementById('equipo-quitar').style.display = e ? '' : 'none';
+  m.style.display = 'flex';
+}
+function cerrarEquipo(){ document.getElementById('equipo-modal').style.display = 'none'; }
+async function guardarEquipo(quitar){
+  const err = document.getElementById('equipo-err');
+  const clave = document.getElementById('equipo-clave').value.trim();
+  const sel = document.getElementById('equipo-sel');
+  if(!quitar && !sel.value){ err.textContent = 'Elige la obra'; return; }
+  if(!clave){ err.textContent = 'Escribe el PIN de director'; return; }
+  err.textContent = 'Verificando…';
+  try { await rpc('checador_admin_verificar', { p_pin: clave }); }
+  catch(e){ err.textContent = e.servidor ? 'Clave incorrecta' : 'Se necesita señal para cambiar la obra del equipo'; return; }
+  if(quitar){ try{ localStorage.removeItem(CHK_EQUIPO); }catch(e){} showToast('Este equipo ya no tiene obra fija'); }
+  else { const o = obrasData.find(x => x.id === sel.value); lsSet(CHK_EQUIPO, { id: o.id, nombre: o.nombre }); showToast('📌 Equipo fijo en ' + o.nombre); }
+  cerrarEquipo(); pintarEquipoLogin();
+}
 function pintarSelectorObra(){
   const s = document.getElementById('w-obra-sel');
   const w = currentWorker;
+  const eq = obraEquipo();
+  if(eq){
+    s.innerHTML = '<option value="'+eq.id+'" selected>📌 '+esc(eq.nombre)+'</option>';
+    s.disabled = true; s.onchange = null; return;
+  }
+  s.disabled = false;
   const recordada = lsGet('chk_obra_' + w.id, null);
   const pref = recordada || w.ultima_obra_id || w.obra_id || '';
   s.innerHTML = '<option value="">— Elige la obra o lugar —</option>' +
@@ -539,6 +593,7 @@ async function enviarPendientes(){
   if(currentWorker && !lsGet(CHK_COLA, []).some(x=>x.trabajador_id===currentWorker.id)) cargarHoy();
 }
 function renderPendientesLogin(){
+  try{ pintarEquipoLogin(); }catch(e){}
   const el = document.getElementById('chk-pendientes'); if(!el) return;
   const n = lsGet(CHK_COLA, []).length, r = lsGet('chk_rechazados_v1', []).length;
   el.textContent = n ? ('📶 ' + n + ' registro' + (n>1?'s':'') + ' guardado' + (n>1?'s':'') + ' sin señal, se enviará' + (n>1?'n':'') + ' al haber internet') : '';
